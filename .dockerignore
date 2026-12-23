@@ -1,0 +1,14 @@
+target/
+dist/
+models/
+scripts/
+.git/
+.github/
+.gitignore
+.env
+.env.*
+.DS_Store
+README.md
+LICENSE
+docker-compose.yml
+Makefile

@@ -1,0 +1,31 @@
+services:
+  ddddocr-api:
+    image: ${DDDDOCR_IMAGE:-ghcr.io/sxhoio/ddddocr-native:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    # Supports both linux/amd64 and linux/arm64 natively (override with platform: if needed).
+    container_name: ddddocr-api
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${DDDDOCR_PORT:-8080}:8080"
+    # Official ONNX models are bundled in /app/models out of the box.
+    # Uncomment below to override with local or custom dddd_trainer models:
+    # volumes:
+    #   - ./models:/app/models:ro
+    environment:
+      DDDDOCR_HOST: 0.0.0.0
+      DDDDOCR_PORT: 8080
+      DDDDOCR_MODELS_DIR: /app/models
+      DDDDOCR_OCR: "${DDDDOCR_OCR:-true}"
+      DDDDOCR_BETA: "${DDDDOCR_BETA:-true}"
+      DDDDOCR_DET: "${DDDDOCR_DET:-true}"
+      DDDDOCR_DEFAULT_MODEL: "${DDDDOCR_DEFAULT_MODEL:-default}"
+      DDDDOCR_POOL_SIZE: "${DDDDOCR_POOL_SIZE:-1}"
+      DDDDOCR_INTRA_THREADS: "${DDDDOCR_INTRA_THREADS:-0}"
+      DDDDOCR_INTER_THREADS: "${DDDDOCR_INTER_THREADS:-1}"
+      DDDDOCR_MAX_IMAGE_BYTES: "${DDDDOCR_MAX_IMAGE_BYTES:-8388608}"
+      DDDDOCR_MAX_IMAGE_SIDE: "${DDDDOCR_MAX_IMAGE_SIDE:-4096}"
+      DDDDOCR_LOG_LEVEL: "${DDDDOCR_LOG_LEVEL:-info}"
+      # DDDDOCR_API_KEY: "${DDDDOCR_API_KEY:-}"

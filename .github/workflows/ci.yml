@@ -1,0 +1,765 @@
+# GitHub Actions CI/CD & Release Workflow
+#
+# Builds, tests, and publishes multi-arch (linux/amd64 + linux/arm64) FROM scratch
+# Docker images and standalone Linux ELF binaries using GitHub's native amd64 and
+# arm64 hosted runners (no QEMU emulation required on public repositories).
+#
+# Triggers:
+#   - push main:          test + native smoke test + publish multi-arch `latest`, `sha-<7>`, `slim`, `sha-<7>-slim`
+#   - push v* tag:        same + semver tags + GitHub Release with amd64/arm64 binaries & SHA256SUMS.txt
+#   - pull_request main:  test + native smoke test on both amd64 and arm64 (no push)
+#   - workflow_dispatch:  manual run with optional push / slim switches
+#
+# Container Registries:
+#   - GHCR (ghcr.io/<owner>/<repo>): enabled automatically via GITHUB_TOKEN
+#   - Docker Hub (optional mirror):  configure DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets
+#   - Aliyun ACR (optional mirror):  configure ALIYUN_REGISTRY_URL, ALIYUN_REGISTRY_USERNAME,
+#                                    ALIYUN_REGISTRY_PASSWORD, ALIYUN_NAMESPACE, ALIYUN_REPOSITORY secrets
+name: CI / Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      push:
+        description: 'Push multi-arch images to container registries'
+        type: boolean
+        required: false
+        default: true
+      publish_slim:
+        description: 'Also build and publish slim (no-model) image variant'
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Prepare Metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      should_push: ${{ steps.meta.outputs.should_push }}
+      publish_slim: ${{ steps.meta.outputs.publish_slim }}
+      is_tag: ${{ steps.meta.outputs.is_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      ghcr_image: ${{ steps.meta.outputs.ghcr_image }}
+      repo_name: ${{ steps.meta.outputs.repo_name }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      build_date: ${{ steps.meta.outputs.build_date }}
+      source_url: ${{ steps.meta.outputs.source_url }}
+      runtime_tags: ${{ steps.meta.outputs.runtime_tags }}
+      slim_tags: ${{ steps.meta.outputs.slim_tags }}
+    steps:
+      - name: Compute build metadata and tags
+        id: meta
+        env:
+          INPUT_PUSH: ${{ github.event.inputs.push }}
+          INPUT_PUBLISH_SLIM: ${{ github.event.inputs.publish_slim }}
+        run: |
+          set -euo pipefail
+
+          SHOULD_PUSH="false"
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            SHOULD_PUSH="true"
+          elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_PUSH:-true}" != "false" ]; then
+            SHOULD_PUSH="true"
+          fi
+
+          PUBLISH_SLIM="true"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_PUBLISH_SLIM:-true}" = "false" ]; then
+            PUBLISH_SLIM="false"
+          fi
+
+          IS_TAG="false"
+          IS_PRERELEASE="false"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] || [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            IS_TAG="true"
+            if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+              IS_PRERELEASE="true"
+            fi
+          fi
+
+          REPO_LOWER="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          REPO_NAME="${REPO_LOWER##*/}"
+          GHCR_IMAGE="ghcr.io/${REPO_LOWER}"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          SOURCE_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+
+          RUNTIME_TAGS=("sha-${SHORT_SHA}")
+          SLIM_TAGS=("sha-${SHORT_SHA}-slim")
+
+          if [ "${IS_TAG}" = "true" ]; then
+            RUNTIME_TAGS+=("${GITHUB_REF_NAME}")
+            SLIM_TAGS+=("${GITHUB_REF_NAME}-slim")
+            if [[ "${GITHUB_REF_NAME}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+              RUNTIME_TAGS+=("v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" "latest")
+              SLIM_TAGS+=("v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}-slim" "slim")
+            fi
+          elif [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            RUNTIME_TAGS+=("latest")
+            SLIM_TAGS+=("slim")
+          else
+            SAFE_REF="$(printf '%s' "${GITHUB_REF_NAME}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g; s/^-+//; s/-+$//')"
+            if [ -n "${SAFE_REF}" ]; then
+              RUNTIME_TAGS+=("${SAFE_REF}")
+              SLIM_TAGS+=("${SAFE_REF}-slim")
+            fi
+          fi
+
+          dedupe_csv() {
+            local csv=""
+            for item in "$@"; do
+              case ",${csv}," in
+                *",${item},"*) continue ;;
+              esac
+              csv="${csv:+${csv},}${item}"
+            done
+            printf '%s' "${csv}"
+          }
+
+          RUNTIME_TAGS_CSV="$(dedupe_csv "${RUNTIME_TAGS[@]}")"
+          SLIM_TAGS_CSV="$(dedupe_csv "${SLIM_TAGS[@]}")"
+
+          {
+            echo "should_push=${SHOULD_PUSH}"
+            echo "publish_slim=${PUBLISH_SLIM}"
+            echo "is_tag=${IS_TAG}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "ghcr_image=${GHCR_IMAGE}"
+            echo "repo_name=${REPO_NAME}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "build_date=${BUILD_DATE}"
+            echo "source_url=${SOURCE_URL}"
+            echo "runtime_tags=${RUNTIME_TAGS_CSV}"
+            echo "slim_tags=${SLIM_TAGS_CSV}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "GHCR Image    : ${GHCR_IMAGE}"
+          echo "Should push   : ${SHOULD_PUSH}"
+          echo "Publish slim  : ${PUBLISH_SLIM}"
+          echo "Is tag        : ${IS_TAG} (prerelease=${IS_PRERELEASE})"
+          echo "Runtime tags  : ${RUNTIME_TAGS_CSV}"
+          echo "Slim tags     : ${SLIM_TAGS_CSV}"
+
+  build:
+    name: Build & Test (${{ matrix.platform }})
+    needs: [prepare]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: needs.prepare.outputs.should_push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build runtime image & run Rust unit tests
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          target: runtime
+          load: true
+          provenance: false
+          sbom: false
+          tags: ddddocr-api:smoke-${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.title=ddddocr-api
+            org.opencontainers.image.description=Standalone Rust single-binary API server for DdddOcr (OCR, detection, slide captcha)
+            org.opencontainers.image.source=${{ needs.prepare.outputs.source_url }}
+            org.opencontainers.image.url=${{ needs.prepare.outputs.source_url }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.created=${{ needs.prepare.outputs.build_date }}
+            org.opencontainers.image.licenses=MIT
+          cache-from: type=gha,scope=ddddocr-api-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=ddddocr-api-${{ matrix.arch }}
+
+      - name: Smoke test runtime scratch container
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          IMG="ddddocr-api:smoke-${ARCH}"
+          CNAME="ddddocr-smoke-${ARCH}"
+          cleanup() { docker rm -f "${CNAME}" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+
+          docker run --rm "${IMG}" --version
+          docker run --rm "${IMG}" --help >/dev/null
+
+          docker run -d --name "${CNAME}" -p 127.0.0.1:18080:8080 "${IMG}" >/dev/null
+
+          ok=0
+          for _ in $(seq 1 60); do
+            if docker exec "${CNAME}" /usr/local/bin/ddddocr-api --healthcheck >/dev/null 2>&1; then
+              ok=1
+              break
+            fi
+            sleep 0.5
+          done
+
+          logs="$(docker logs "${CNAME}" 2>&1 || true)"
+          if [ "${ok}" -ne 1 ]; then
+            echo "::error::Healthcheck smoke test failed for ${ARCH}"
+            echo "${logs}"
+            exit 1
+          fi
+
+          esc="$(printf '\033')"
+          clean_logs="$(printf '%s\n' "${logs}" | sed -E "s/${esc}\[[0-9;]*[[:alpha:]]//g")"
+          for expected in "ocr_default=true" "ocr_beta=true" "detection=true"; do
+            if ! printf '%s\n' "${clean_logs}" | grep -q "${expected}"; then
+              echo "::error::Bundled model check failed for ${ARCH}: missing ${expected}"
+              echo "${logs}"
+              exit 1
+            fi
+          done
+
+          python3 - <<'PY'
+          import base64, json, struct, urllib.parse, urllib.request, zlib
+
+          BASE = "http://127.0.0.1:18080"
+
+          def make_png(w, h, fn):
+              raw = bytearray()
+              for y in range(h):
+                  raw.append(0)
+                  for x in range(w):
+                      r, g, b = fn(x, y)
+                      raw.extend((r, g, b))
+              def chunk(tag, data):
+                  return (
+                      struct.pack(">I", len(data))
+                      + tag
+                      + data
+                      + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+                  )
+              ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+              return (
+                  b"\x89PNG\r\n\x1a\n"
+                  + chunk(b"IHDR", ihdr)
+                  + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+                  + chunk(b"IEND", b"")
+              )
+
+          def get_json(path):
+              with urllib.request.urlopen(BASE + path, timeout=15) as r:
+                  assert r.status == 200
+                  return json.loads(r.read().decode())
+
+          def post(path, data, content_type):
+              req = urllib.request.Request(
+                  BASE + path, data=data, headers={"Content-Type": content_type}, method="POST"
+              )
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  assert r.status == 200
+                  return json.loads(r.read().decode())
+
+          health = get_json("/health")
+          assert health["status"] == "ok", health
+          assert health["models"]["ocr_default"]["loaded"] is True
+          assert health["models"]["ocr_beta"]["loaded"] is True
+          assert health["models"]["detection"]["loaded"] is True
+
+          cfg = get_json("/config")
+          assert cfg["normalization"] == "[-1, 1]", cfg
+
+          spec = get_json("/openapi.json")
+          assert spec["openapi"] == "3.0.3"
+
+          png_bg = make_png(160, 64, lambda x, y: (240, 240, 240))
+          png_gap = make_png(160, 64, lambda x, y: (20, 20, 20) if 60 <= x < 90 and 16 <= y < 46 else (240, 240, 240))
+          b64_bg = base64.b64encode(png_bg).decode()
+          b64_gap = base64.b64encode(png_gap).decode()
+
+          r_ocr = post("/ocr", json.dumps({"image": b64_bg}).encode(), "application/json")
+          assert r_ocr["code"] == 200 and r_ocr["model"] == "default", r_ocr
+
+          r_beta = post(
+              "/ocr",
+              urllib.parse.urlencode({"image": b64_bg, "model": "beta"}).encode(),
+              "application/x-www-form-urlencoded",
+          )
+          assert r_beta["code"] == 200 and r_beta["model"] == "beta", r_beta
+
+          r_det = post("/det", json.dumps({"image": b64_gap}).encode(), "application/json")
+          assert r_det["code"] == 200 and isinstance(r_det["result"], list), r_det
+
+          r_cmp = post(
+              "/slide_comparison",
+              json.dumps({"target_image": b64_gap, "background_image": b64_bg}).encode(),
+              "application/json",
+          )
+          assert r_cmp["code"] == 200 and r_cmp["result"]["target"] == [62, 15], r_cmp
+
+          print("API smoke checks passed: /health, /config, /openapi.json, /ocr (default+beta), /det, /slide_comparison")
+          PY
+
+      - name: Export standalone Linux binary
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          target: binary
+          outputs: type=local,dest=dist
+          cache-from: type=gha,scope=ddddocr-api-${{ matrix.arch }}
+
+      - name: Verify standalone binary natively
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          BIN="dist/ddddocr-api-linux-${ARCH}"
+          chmod +x "${BIN}"
+          ls -lh "${BIN}"
+          "${BIN}" --version
+          "${BIN}" --help >/dev/null
+
+      - name: Upload standalone binary artifact
+        if: needs.prepare.outputs.is_tag == 'true' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.arch }}
+          path: dist/ddddocr-api-linux-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Push runtime image by digest to GHCR
+        id: push_runtime
+        if: needs.prepare.outputs.should_push == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          target: runtime
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.title=ddddocr-api
+            org.opencontainers.image.description=Standalone Rust single-binary API server for DdddOcr (OCR, detection, slide captcha)
+            org.opencontainers.image.source=${{ needs.prepare.outputs.source_url }}
+            org.opencontainers.image.url=${{ needs.prepare.outputs.source_url }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.created=${{ needs.prepare.outputs.build_date }}
+            org.opencontainers.image.licenses=MIT
+          cache-from: type=gha,scope=ddddocr-api-${{ matrix.arch }}
+          outputs: type=image,name=${{ needs.prepare.outputs.ghcr_image }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export runtime digest
+        if: needs.prepare.outputs.should_push == 'true'
+        env:
+          DIGEST: ${{ steps.push_runtime.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/digests-runtime"
+          touch "${RUNNER_TEMP}/digests-runtime/${DIGEST#sha256:}"
+
+      - name: Upload runtime digest artifact
+        if: needs.prepare.outputs.should_push == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-runtime-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests-runtime/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Build slim image (no models)
+        if: needs.prepare.outputs.publish_slim == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          target: runtime-slim
+          load: true
+          provenance: false
+          sbom: false
+          tags: ddddocr-api:smoke-slim-${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.title=ddddocr-api
+            org.opencontainers.image.description=Standalone Rust single-binary API server for DdddOcr (slim image without bundled models)
+            org.opencontainers.image.source=${{ needs.prepare.outputs.source_url }}
+            org.opencontainers.image.url=${{ needs.prepare.outputs.source_url }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.created=${{ needs.prepare.outputs.build_date }}
+            org.opencontainers.image.licenses=MIT
+          cache-from: type=gha,scope=ddddocr-api-${{ matrix.arch }}
+
+      - name: Smoke test slim container
+        if: needs.prepare.outputs.publish_slim == 'true'
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          IMG="ddddocr-api:smoke-slim-${ARCH}"
+          CNAME="ddddocr-smoke-slim-${ARCH}"
+          cleanup() { docker rm -f "${CNAME}" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+
+          docker run -d --name "${CNAME}" "${IMG}" >/dev/null
+          ok=0
+          for _ in $(seq 1 30); do
+            if docker exec "${CNAME}" /usr/local/bin/ddddocr-api --healthcheck >/dev/null 2>&1; then
+              ok=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "${ok}" -ne 1 ]; then
+            echo "::error::Slim container healthcheck failed for ${ARCH}"
+            docker logs "${CNAME}" 2>&1 || true
+            exit 1
+          fi
+          echo "Slim container smoke test passed for ${ARCH}"
+
+      - name: Push slim image by digest to GHCR
+        id: push_slim
+        if: needs.prepare.outputs.should_push == 'true' && needs.prepare.outputs.publish_slim == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          target: runtime-slim
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.title=ddddocr-api
+            org.opencontainers.image.description=Standalone Rust single-binary API server for DdddOcr (slim image without bundled models)
+            org.opencontainers.image.source=${{ needs.prepare.outputs.source_url }}
+            org.opencontainers.image.url=${{ needs.prepare.outputs.source_url }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.created=${{ needs.prepare.outputs.build_date }}
+            org.opencontainers.image.licenses=MIT
+          cache-from: type=gha,scope=ddddocr-api-${{ matrix.arch }}
+          outputs: type=image,name=${{ needs.prepare.outputs.ghcr_image }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export slim digest
+        if: needs.prepare.outputs.should_push == 'true' && needs.prepare.outputs.publish_slim == 'true'
+        env:
+          DIGEST: ${{ steps.push_slim.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/digests-slim"
+          touch "${RUNNER_TEMP}/digests-slim/${DIGEST#sha256:}"
+
+      - name: Upload slim digest artifact
+        if: needs.prepare.outputs.should_push == 'true' && needs.prepare.outputs.publish_slim == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-slim-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests-slim/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-ghcr:
+    name: Publish Multi-Arch Manifest (GHCR)
+    needs: [prepare, build]
+    if: needs.prepare.outputs.should_push == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download runtime digest artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests-runtime
+          pattern: digests-runtime-*
+          merge-multiple: true
+
+      - name: Download slim digest artifacts
+        if: needs.prepare.outputs.publish_slim == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests-slim
+          pattern: digests-slim-*
+          merge-multiple: true
+
+      - name: Create and verify multi-arch manifests on GHCR
+        env:
+          GHCR_IMAGE: ${{ needs.prepare.outputs.ghcr_image }}
+          RUNTIME_TAGS_CSV: ${{ needs.prepare.outputs.runtime_tags }}
+          SLIM_TAGS_CSV: ${{ needs.prepare.outputs.slim_tags }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+          PUBLISH_SLIM: ${{ needs.prepare.outputs.publish_slim }}
+        run: |
+          set -euo pipefail
+
+          merge_and_verify() {
+            local dir="$1"
+            local tags_csv="$2"
+            local verify_tag="$3"
+
+            local args=()
+            IFS=',' read -r -a tags <<< "${tags_csv}"
+            for t in "${tags[@]}"; do
+              args+=(--tag "${GHCR_IMAGE}:${t}")
+            done
+
+            local count=0
+            for f in "${dir}"/*; do
+              [ -f "${f}" ] || continue
+              args+=("${GHCR_IMAGE}@sha256:$(basename "${f}")")
+              count=$((count + 1))
+            done
+
+            if [ "${count}" -lt 2 ]; then
+              echo "::error::Expected at least 2 arch digests in ${dir}, found ${count}"
+              exit 1
+            fi
+
+            docker buildx imagetools create "${args[@]}"
+
+            local info
+            info="$(docker buildx imagetools inspect "${GHCR_IMAGE}:${verify_tag}")"
+            echo "${info}"
+            for plat in "linux/amd64" "linux/arm64"; do
+              if ! printf '%s\n' "${info}" | grep -q "${plat}"; then
+                echo "::error::Published manifest ${GHCR_IMAGE}:${verify_tag} is missing ${plat}"
+                exit 1
+              fi
+            done
+          }
+
+          merge_and_verify "${RUNNER_TEMP}/digests-runtime" "${RUNTIME_TAGS_CSV}" "sha-${SHORT_SHA}"
+          if [ "${PUBLISH_SLIM}" = "true" ]; then
+            merge_and_verify "${RUNNER_TEMP}/digests-slim" "${SLIM_TAGS_CSV}" "sha-${SHORT_SHA}-slim"
+          fi
+
+          {
+            echo "### Multi-Arch Images Published (GHCR)"
+            echo ""
+            echo "- **Platforms**: \`linux/amd64\`, \`linux/arm64\`"
+            echo "- **All-in-one (bundled models)**:"
+            IFS=',' read -r -a rtags <<< "${RUNTIME_TAGS_CSV}"
+            for t in "${rtags[@]}"; do
+              echo "  - \`${GHCR_IMAGE}:${t}\`"
+            done
+            if [ "${PUBLISH_SLIM}" = "true" ]; then
+              echo "- **Slim (no bundled models)**:"
+              IFS=',' read -r -a stags <<< "${SLIM_TAGS_CSV}"
+              for t in "${stags[@]}"; do
+                echo "  - \`${GHCR_IMAGE}:${t}\`"
+              done
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  mirror-dockerhub:
+    name: Mirror to Docker Hub (Optional)
+    needs: [prepare, merge-ghcr]
+    if: needs.prepare.outputs.should_push == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    env:
+      DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+      DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+      DH_REPO: ${{ vars.DOCKERHUB_REPOSITORY || needs.prepare.outputs.repo_name }}
+      GHCR_IMAGE: ${{ needs.prepare.outputs.ghcr_image }}
+      RUNTIME_TAGS_CSV: ${{ needs.prepare.outputs.runtime_tags }}
+      SLIM_TAGS_CSV: ${{ needs.prepare.outputs.slim_tags }}
+      SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+      PUBLISH_SLIM: ${{ needs.prepare.outputs.publish_slim }}
+    steps:
+      - name: Install skopeo
+        if: ${{ env.DH_USER != '' && env.DH_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends skopeo
+
+      - name: Copy multi-arch manifests to Docker Hub
+        if: ${{ env.DH_USER != '' && env.DH_TOKEN != '' }}
+        env:
+          GH_ACTOR: ${{ github.actor }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          DEST_IMAGE="docker.io/$(printf '%s' "${DH_USER}" | tr '[:upper:]' '[:lower:]')/${DH_REPO}"
+
+          IFS=',' read -r -a rtags <<< "${RUNTIME_TAGS_CSV}"
+          for t in "${rtags[@]}"; do
+            echo "=== Mirroring ${GHCR_IMAGE}:sha-${SHORT_SHA} -> ${DEST_IMAGE}:${t} ==="
+            skopeo copy --all --retry-times 3 \
+              --src-creds "${GH_ACTOR}:${GH_TOKEN}" \
+              --dest-creds "${DH_USER}:${DH_TOKEN}" \
+              "docker://${GHCR_IMAGE}:sha-${SHORT_SHA}" \
+              "docker://${DEST_IMAGE}:${t}"
+          done
+
+          if [ "${PUBLISH_SLIM}" = "true" ]; then
+            IFS=',' read -r -a stags <<< "${SLIM_TAGS_CSV}"
+            for t in "${stags[@]}"; do
+              echo "=== Mirroring ${GHCR_IMAGE}:sha-${SHORT_SHA}-slim -> ${DEST_IMAGE}:${t} ==="
+              skopeo copy --all --retry-times 3 \
+                --src-creds "${GH_ACTOR}:${GH_TOKEN}" \
+                --dest-creds "${DH_USER}:${DH_TOKEN}" \
+                "docker://${GHCR_IMAGE}:sha-${SHORT_SHA}-slim" \
+                "docker://${DEST_IMAGE}:${t}"
+            done
+          fi
+
+  mirror-aliyun:
+    name: Mirror to Aliyun ACR (Optional)
+    needs: [prepare, merge-ghcr]
+    if: needs.prepare.outputs.should_push == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    env:
+      ALIYUN_URL: ${{ secrets.ALIYUN_REGISTRY_URL }}
+      ALIYUN_USER: ${{ secrets.ALIYUN_REGISTRY_USERNAME }}
+      ALIYUN_PASS: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
+      ALIYUN_NS: ${{ secrets.ALIYUN_NAMESPACE }}
+      ALIYUN_REPO: ${{ secrets.ALIYUN_REPOSITORY }}
+      GHCR_IMAGE: ${{ needs.prepare.outputs.ghcr_image }}
+      RUNTIME_TAGS_CSV: ${{ needs.prepare.outputs.runtime_tags }}
+      SLIM_TAGS_CSV: ${{ needs.prepare.outputs.slim_tags }}
+      SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+      PUBLISH_SLIM: ${{ needs.prepare.outputs.publish_slim }}
+    steps:
+      - name: Install skopeo
+        if: ${{ env.ALIYUN_URL != '' && env.ALIYUN_USER != '' && env.ALIYUN_PASS != '' && env.ALIYUN_NS != '' && env.ALIYUN_REPO != '' }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends skopeo
+
+      - name: Copy multi-arch manifests to Aliyun ACR
+        if: ${{ env.ALIYUN_URL != '' && env.ALIYUN_USER != '' && env.ALIYUN_PASS != '' && env.ALIYUN_NS != '' && env.ALIYUN_REPO != '' }}
+        env:
+          GH_ACTOR: ${{ github.actor }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          CLEAN_URL="$(printf '%s' "${ALIYUN_URL}" | sed -E 's#^https?://##; s#/+$##')"
+          DEST_IMAGE="${CLEAN_URL}/${ALIYUN_NS}/${ALIYUN_REPO}"
+
+          IFS=',' read -r -a rtags <<< "${RUNTIME_TAGS_CSV}"
+          for t in "${rtags[@]}"; do
+            echo "=== Mirroring ${GHCR_IMAGE}:sha-${SHORT_SHA} -> ${DEST_IMAGE}:${t} ==="
+            skopeo copy --all --retry-times 3 \
+              --src-creds "${GH_ACTOR}:${GH_TOKEN}" \
+              --dest-creds "${ALIYUN_USER}:${ALIYUN_PASS}" \
+              "docker://${GHCR_IMAGE}:sha-${SHORT_SHA}" \
+              "docker://${DEST_IMAGE}:${t}"
+          done
+
+          if [ "${PUBLISH_SLIM}" = "true" ]; then
+            IFS=',' read -r -a stags <<< "${SLIM_TAGS_CSV}"
+            for t in "${stags[@]}"; do
+              echo "=== Mirroring ${GHCR_IMAGE}:sha-${SHORT_SHA}-slim -> ${DEST_IMAGE}:${t} ==="
+              skopeo copy --all --retry-times 3 \
+                --src-creds "${GH_ACTOR}:${GH_TOKEN}" \
+                --dest-creds "${ALIYUN_USER}:${ALIYUN_PASS}" \
+                "docker://${GHCR_IMAGE}:sha-${SHORT_SHA}-slim" \
+                "docker://${DEST_IMAGE}:${t}"
+            done
+          fi
+
+  release:
+    name: Create GitHub Release
+    needs: [prepare, build, merge-ghcr]
+    if: needs.prepare.outputs.is_tag == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download standalone binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: binary-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          GHCR_IMAGE: ${{ needs.prepare.outputs.ghcr_image }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          PUBLISH_SLIM: ${{ needs.prepare.outputs.publish_slim }}
+        run: |
+          set -euo pipefail
+          chmod +x release-assets/ddddocr-api-linux-*
+          (
+            cd release-assets
+            sha256sum ddddocr-api-linux-* > SHA256SUMS.txt
+          )
+          cat release-assets/SHA256SUMS.txt
+
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          {
+            echo "## Docker Images (linux/amd64 + linux/arm64)"
+            echo ""
+            echo '```bash'
+            echo "# All-in-one (official ONNX models bundled)"
+            echo "docker pull ${GHCR_IMAGE}:${TAG}"
+            if [ "${PUBLISH_SLIM}" = "true" ]; then
+              echo ""
+              echo "# Slim (no bundled models, mount /app/models externally)"
+              echo "docker pull ${GHCR_IMAGE}:${TAG}-slim"
+            fi
+            echo '```'
+          } > "${NOTES_FILE}"
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            EXTRA_ARGS=()
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "${TAG}" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${TAG}" \
+              --notes "$(cat "${NOTES_FILE}")" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi
